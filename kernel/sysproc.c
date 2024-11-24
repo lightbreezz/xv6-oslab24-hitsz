@@ -18,10 +18,52 @@ uint64 sys_getpid(void) { return myproc()->pid; }
 
 uint64 sys_fork(void) { return fork(); }
 
+uint64 sys_yield(void) {
+    struct proc *p = myproc();  // 获取当前进程
+    //struct cpu *c = mycpu();    // 当前 CPU 的结构体
+    acquire(&p->lock);
+
+    // 打印当前进程上下文保存地址区间
+    printf("Save the context of the process to the memory region from address %p to %p\n",
+           (void*)&p->context, (void*)((char*)&p->context + sizeof(p->context)));
+    // printf("Save the context of the process to the memory region from address %p to %p\n",
+    //    (void*)&p->context, (void*)((char*)&p->context + 112));I hate the char*
+
+    // 打印当前进程的 pid 和用户态 PC 值
+    printf("Current running process pid is %d and user pc is %p\n", 
+           p->pid, p->trapframe->epc);
+
+    release(&p->lock);
+
+    // 模拟调度器：寻找下一个 RUNNABLE 的进程
+    struct proc *next = 0;
+    for (int i = 0; i < NPROC; i++) {
+    struct proc *pp = &proc[i];
+    if (pp->state == RUNNABLE) {
+        next = pp;
+        printf("Next runnable process pid is %d and user pc is %p\n", 
+               pp->pid, pp->trapframe->epc);
+        break;
+    }
+}
+
+    if (next) {
+        yield();  // 调用内核的调度逻辑，让出 CPU
+    } else {
+        printf("No RUNNABLE process found.\n");
+    }
+
+    return 0;
+}
+
+
+
 uint64 sys_wait(void) {
   uint64 p;
+  int flags;
   if (argaddr(0, &p) < 0) return -1;
-  return wait(p);
+  if (argint(1, &flags) < 0) return -1;
+  return wait(p, flags);
 }
 
 uint64 sys_sbrk(void) {

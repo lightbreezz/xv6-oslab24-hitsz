@@ -269,9 +269,28 @@ int fork(void) {
 
 // Pass p's abandoned children to init.
 // Caller must hold p->lock.
+
+//change
+char* state2print(enum procstate state) {
+  switch (state) {
+    case UNUSED:
+      return "unused";
+    case SLEEPING:
+      return "sleep";
+    case RUNNABLE:
+      return "runnable";
+    case RUNNING:
+      return "run";
+    case ZOMBIE:
+      return "zombie";
+    default:
+      return "unknown";
+  }
+}
+
 void reparent(struct proc *p) {
   struct proc *pp;
-
+  int child_num = 0;
   for (pp = proc; pp < &proc[NPROC]; pp++) {
     // this code uses pp->parent without holding pp->lock.
     // acquiring the lock first could cause a deadlock
@@ -282,6 +301,8 @@ void reparent(struct proc *p) {
       // because only the parent changes it, and we're the parent.
       acquire(&pp->lock);
       pp->parent = initproc;
+      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n", p->pid, child_num, pp->pid, pp->name, state2print(pp->state));
+      ++child_num;
       // we should wake up init here, but that would require
       // initproc->lock, which would be a deadlock, since we hold
       // the lock on one of init's children (pp). this is why
@@ -330,13 +351,14 @@ void exit(int status) {
   // as anything else.
   acquire(&p->lock);
   struct proc *original_parent = p->parent;
+  exit_info("proc %d exit, parent pid %d, name %s, state %s\n", p->pid, p->parent->pid, p->parent->name, state2print(p->parent->state));
   release(&p->lock);
 
   // we need the parent's lock in order to wake it up from wait().
   // the parent-then-child rule says we have to lock it first.
   acquire(&original_parent->lock);
 
-  acquire(&p->lock);
+  acquire(&p->lock);//question why? It is necessary to release p->lock here?
 
   // Give any children to init.
   reparent(p);
@@ -356,7 +378,7 @@ void exit(int status) {
 
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
-int wait(uint64 addr) {
+int wait(uint64 addr, int flags) {
   struct proc *np;
   int havekids, pid;
   struct proc *p = myproc();
@@ -395,7 +417,7 @@ int wait(uint64 addr) {
     }
 
     // No point waiting if we don't have any children.
-    if (!havekids || p->killed) {
+    if (!havekids || p->killed || flags) {
       release(&p->lock);
       return -1;
     }

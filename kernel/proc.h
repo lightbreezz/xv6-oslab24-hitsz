@@ -16,7 +16,7 @@ struct context {
   uint64 s9;
   uint64 s10;
   uint64 s11;
-};
+};//112字节
 
 // Per-CPU state.
 struct cpu {
@@ -104,3 +104,5 @@ struct proc {
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 };
+// 声明全局进程表
+extern struct proc proc[NPROC];
