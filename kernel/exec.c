@@ -17,6 +17,7 @@ int exec(char *path, char **argv) {
   struct inode *ip;
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
+  pagetable_t k_pagetable = 0, oldk_pagetable;// kernel pagetable
   struct proc *p = myproc();
 
   begin_op();
@@ -32,7 +33,7 @@ int exec(char *path, char **argv) {
   if (elf.magic != ELF_MAGIC) goto bad;
 
   if ((pagetable = proc_pagetable(p)) == 0) goto bad;
-
+  if ((k_pagetable = proc_kpagetable(p)) == 0) goto bad;  // kernel pagetable
   // Load program into memory.
   for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
     if (readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
@@ -78,7 +79,7 @@ int exec(char *path, char **argv) {
   sp -= sp % 16;
   if (sp < stackbase) goto bad;
   if (copyout(pagetable, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) < 0) goto bad;
-
+  if(sync_pagetable(pagetable, k_pagetable) < 0) goto bad;
   // arguments to user main(argc, argv)
   // argc is returned via the system call return
   // value, which goes in a0.
@@ -91,16 +92,27 @@ int exec(char *path, char **argv) {
 
   // Commit to the user image.
   oldpagetable = p->pagetable;
+  oldk_pagetable = p->k_pagetable; // kernel pagetable
   p->pagetable = pagetable;
+  p->k_pagetable = k_pagetable;// kernel pagetable
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = main
   p->trapframe->sp = sp;          // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
+  //proc_freek_pagetable(oldk_pagetable);// kernel pagetable not need size
+  w_satp(MAKE_SATP(k_pagetable));
+  sfence_vma();
+  proc_freek_pagetable(oldk_pagetable, p->kstack);  // 交回给全局
 
+  //print pagetable
+  if(p->pid == 1){
+    vmprint(p->pagetable);
+  }
   return argc;  // this ends up in a0, the first argument to main(argc, argv)
 
 bad:
   if (pagetable) proc_freepagetable(pagetable, sz);
+  if(k_pagetable) proc_freek_pagetable(k_pagetable, p->kstack);// kernel pagetable 
   if (ip) {
     iunlockput(ip);
     end_op();

@@ -79,13 +79,19 @@ struct trapframe {
   /* 272 */ uint64 t5;
   /* 280 */ uint64 t6;
 };
+// struct spinlock {
+//   uint locked;       // Is the lock held?
 
+//   // For debugging:
+//   char *name;        // Name of lock.
+//   struct cpu *cpu;   // The cpu holding the lock.
+// };
 enum procstate { UNUSED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 // Per-process state
 struct proc {
   struct spinlock lock;
-
+  
   // p->lock must be held when using these:
   enum procstate state;        // Process state
   struct proc *parent;         // Parent process
@@ -103,4 +109,6 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  pagetable_t k_pagetable;  //kernel pagetable
+  uint64 kstack_pa;         //kernel stack physical address
 };
