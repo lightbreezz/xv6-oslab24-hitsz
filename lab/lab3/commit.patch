@@ -1,0 +1,564 @@
+diff --git a/.gitignore b/.gitignore
+index 29b599f..bfc6894 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -25,3 +25,4 @@ barrier
+ compile_commands.json
+ .gdb_history
+ .cache/
++commit.patch
+\ No newline at end of file
+diff --git a/Makefile b/Makefile
+index 6d33c99..d9a1c31 100644
+--- a/Makefile
++++ b/Makefile
+@@ -327,15 +327,8 @@ ping:
+ 	python3 ping.py $(FWDPORT)
+ endif
+ 
+-GDBARGS = 
+-GDBARGS += -ex 'set architecture riscv:rv64'
+-GDBARGS += -ex 'target remote 127.0.0.1:$(GDBPORT)'
+-GDBARGS += -ex 'symbol-file kernel/kernel'
+-GDBARGS += -ex 'set riscv use-compressed-breakpoints yes'
+-
+-
+ gdb: 
+-	$(GDB) $(GDBARGS)
++	$(GDB)
+ 
+ ##
+ ##  FOR testing lab grading script
+diff --git a/kernel/bio.c b/kernel/bio.c
+index 60d91a6..2d4122f 100644
+--- a/kernel/bio.c
++++ b/kernel/bio.c
+@@ -22,15 +22,22 @@
+ #include "defs.h"
+ #include "fs.h"
+ #include "buf.h"
+-
++//结构体指针与结构体的获取成员总是混
++//感谢Clouder，教我学会“偷”hh
++#define NBUCKETS 13
++//双向链表 or 双端队列
++void push_front(struct buf *head, struct buf *node);
++void push_back(struct buf *head, struct buf *node);
++struct buf* pop(struct buf *head);
+ struct {
+-  struct spinlock lock;
++  struct spinlock locks[NBUCKETS];
+   struct buf buf[NBUF];
+ 
+   // Linked list of all buffers, through prev/next.
+   // Sorted by how recently the buffer was used.
+   // head.next is most recent, head.prev is least.
+-  struct buf head;
++ struct buf hashbucket[NBUCKETS]; //每个哈希队列一个linked list及一个lock
++ int freenum[NBUCKETS];//vital to steal
+ } bcache;
+ 
+ void
+@@ -38,18 +45,41 @@ binit(void)
+ {
+   struct buf *b;
+ 
+-  initlock(&bcache.lock, "bcache");
+-
++  //initlock(&bcache.lock, "bcache");
++  //初始化
++   for(int i = 0; i < NBUCKETS; ++i){
++    initlock(&bcache.locks[i], "bcache");
++    bcache.freenum[i] = 0;
++   }
+   // Create linked list of buffers
+-  bcache.head.prev = &bcache.head;
+-  bcache.head.next = &bcache.head;
+-  for(b = bcache.buf; b < bcache.buf+NBUF; b++){
+-    b->next = bcache.head.next;
+-    b->prev = &bcache.head;
++  // bcache.head.prev = &bcache.head;
++  // bcache.head.next = &bcache.head;
++  //头节点尾节点都是本身（初始化）
++  for(int i = 0; i < NBUCKETS; ++i){
++    bcache.hashbucket[i].prev = &bcache.hashbucket[i];
++    bcache.hashbucket[i].next = &bcache.hashbucket[i];
++  }
++  //一个环形链表
++  // for(b = bcache.buf; b < bcache.buf+NBUF; b++){
++  //   b->next = bcache.head.next;
++  //   b->prev = &bcache.head;
++  //   initsleeplock(&b->lock, "buffer");
++  //   bcache.head.next->prev = b;
++  //   bcache.head.next = b;
++  // }
++  //每个NBUF一个环形链表
++  for(int i = 0; i < NBUF; ++i){
++    b = &bcache.buf[i];
++    // b->next = bcache.hashbucket.next;
++    // b->prev = &bcache.hashbucket;
+     initsleeplock(&b->lock, "buffer");
+-    bcache.head.next->prev = b;
+-    bcache.head.next = b;
++    // bcache.hashbucket.next->prev = b;
++    // bcache.hashbucket.next = b;
++    //按照hash值来分配
++    push_front(&bcache.hashbucket[i % NBUCKETS], b);
++    ++bcache.freenum[i % NBUCKETS];
+   }
++  //printf("bcache init finished\n");
+ }
+ 
+ // Look through buffer cache for block on device dev.
+@@ -59,32 +89,76 @@ static struct buf*
+ bget(uint dev, uint blockno)
+ {
+   struct buf *b;
+-
+-  acquire(&bcache.lock);
+-
++  int hash_now = blockno % NBUCKETS; //块号
++  acquire(&bcache.locks[hash_now]);
++  //printf("bget dev %d blockno %d, p %d, free %d\n", dev,blockno, hash_now, bcache.freenum[hash_now]);
+   // Is the block already cached?
+-  for(b = bcache.head.next; b != &bcache.head; b = b->next){
++  for(b = bcache.hashbucket[hash_now].next; b != &bcache.hashbucket[hash_now]; b = b->next){
+     if(b->dev == dev && b->blockno == blockno){
+-      b->refcnt++;
+-      release(&bcache.lock);
+-      acquiresleep(&b->lock);
++      if(b->refcnt == 0) 
++        bcache.freenum[hash_now]--;
++      b->refcnt++; //match!
++      release(&bcache.locks[hash_now]);
++      acquiresleep(&b->lock); //获取找到的缓冲区的睡眠锁 b->lock，确保在对该缓冲区进行操作时不会被其他线程干扰。
+       return b;
+     }
+   }
+ 
+   // Not cached.
+   // Recycle the least recently used (LRU) unused buffer.
+-  for(b = bcache.head.prev; b != &bcache.head; b = b->prev){
+-    if(b->refcnt == 0) {
++  // for(b = bcache.head.prev; b != &bcache.head; b = b->prev){
++  //   if(b->refcnt == 0) {
++  //     b->dev = dev;
++  //     b->blockno = blockno;
++  //     b->valid = 0;
++  //     b->refcnt = 1;
++  //     release(&bcache.lock);
++  //     acquiresleep(&b->lock);
++  //     return b;
++  //   }
++  // }
++  //I use hash instead of LRU, for nevertheless we should lock the links while searching
++  if(bcache.freenum[hash_now] == 0){
++    int max_free = 0, max_id = 0;//like kalloc
++    for(int i = 0; i < NBUCKETS; ++i){
++      if(bcache.freenum[i] > max_free){
++        max_free = bcache.freenum[i];
++        max_id = i;
++      }
++    }
++    if(max_free == 0)
++      panic("no free buffer");
++    acquire(&bcache.locks[max_id]);
++    int steal_num = bcache.freenum[max_id] / 2;
++    bcache.freenum[max_id] -= steal_num, bcache.freenum[hash_now] += steal_num;
++    for(int i = 0; i < steal_num; ++i){
++      b = pop(&bcache.hashbucket[max_id]);
++      push_back(&bcache.hashbucket[hash_now], b);
++      //不是在这里定义
++      // b->dev = dev;
++      // b->blockno = blockno;
++      // b->valid = 0;
++      // b->refcnt = 1;
++    }
++    release(&bcache.locks[max_id]);
++  }
++  //从后往前更新,想象成竖的链表的底部
++  for(b = bcache.hashbucket[hash_now].prev; b != &bcache.hashbucket[hash_now]; b = b->prev){
++    if(b->refcnt == 0){  // free
++      bcache.freenum[hash_now]--;
++      //一不小心写成回收了hh
++      //push_back(&bcache.hashbucket[hash_now], b);
+       b->dev = dev;
+       b->blockno = blockno;
+       b->valid = 0;
+       b->refcnt = 1;
+-      release(&bcache.lock);
++      //可用了，分配完了才释放
++      release(&bcache.locks[hash_now]);
+       acquiresleep(&b->lock);
+       return b;
+     }
+   }
++  //如果前面没能分配，到这里就 panic
+   panic("bget: no buffers");
+ }
+ 
+@@ -116,38 +190,74 @@ bwrite(struct buf *b)
+ void
+ brelse(struct buf *b)
+ {
++  //睡眠🔒，便于对缓冲区进行操作
+   if(!holdingsleep(&b->lock))
+     panic("brelse");
+ 
+   releasesleep(&b->lock);
+-
+-  acquire(&bcache.lock);
++  int hash_now = b->blockno % NBUCKETS;
++  acquire(&bcache.locks[hash_now]);
+   b->refcnt--;
+   if (b->refcnt == 0) {
+     // no one is waiting for it.
++    //不用修改，记得加上num
+     b->next->prev = b->prev;
+     b->prev->next = b->next;
+-    b->next = bcache.head.next;
+-    b->prev = &bcache.head;
+-    bcache.head.next->prev = b;
+-    bcache.head.next = b;
++    b->next = bcache.hashbucket[hash_now].next;
++    b->prev = &bcache.hashbucket[hash_now];
++    bcache.hashbucket[hash_now].next->prev = b;
++    bcache.hashbucket[hash_now].next = b;
++    bcache.freenum[hash_now]++;
+   }
+   
+-  release(&bcache.lock);
++  release(&bcache.locks[hash_now]);
+ }
+ 
+ void
+ bpin(struct buf *b) {
+-  acquire(&bcache.lock);
++  //无脑修改
++  int hash_now = b->blockno % NBUCKETS;
++  acquire(&bcache.locks[hash_now]);
+   b->refcnt++;
+-  release(&bcache.lock);
++  release(&bcache.locks[hash_now]);
+ }
+ 
+ void
+ bunpin(struct buf *b) {
+-  acquire(&bcache.lock);
++  int hash_now = b->blockno % NBUCKETS;
++  acquire(&bcache.locks[hash_now]);
+   b->refcnt--;
+-  release(&bcache.lock);
++  release(&bcache.locks[hash_now]);
+ }
+ 
+ 
++//head 不表示数据，只是一个链表头
++//类似一个环形链表，把 head->prev 作为尾节点，head->next 表示头节点
++void push_front(struct buf *head, struct buf *node) {
++  //update neighbor
++  node->prev = head, node->next = head->next;
++  //update head
++  head->next->prev = node; //头节点的下一个节点的前驱指针指向新节点
++  head->next = node; //头节点的后继指针指向新节点
++}
++
++void push_back(struct buf *head, struct buf *node) {
++  //update neighbor
++  node->prev = head->prev, node->next = head;
++  //update head
++  head->prev->next = node; //尾节点的上一个节点的后继指针指向新节点
++  head->prev = node; //尾节点的前驱指针指向新节点
++}
++
++//出队列，从后往前，找到第一个 refcnt=0，然后删除之
++struct buf* pop(struct buf *head) {
++  struct buf* b;
++  for(b = head->prev; b != head;b = b->prev) {
++    if(b->refcnt == 0) {
++      b->prev->next = b->next;
++      b->next->prev = b->prev;
++      return b;
++    }
++  }
++  return 0;
++}
+\ No newline at end of file
+diff --git a/kernel/kalloc.c b/kernel/kalloc.c
+index fa6a0ac..85ed562 100644
+--- a/kernel/kalloc.c
++++ b/kernel/kalloc.c
+@@ -8,35 +8,108 @@
+ #include "spinlock.h"
+ #include "riscv.h"
+ #include "defs.h"
++#include "proc.h"
+ 
+-void freerange(void *pa_start, void *pa_end);
++void freerange_cpu(void *pa_start, void *pa_end, int id);
++void kfree_cpu(void *pa, int id);
+ 
+ extern char end[]; // first address after kernel.
+                    // defined by kernel.ld.
+ 
+ struct run {
+   struct run *next;
+-};
++};//每个 run 结构体代表一个可用的内存块，通过 next 指针链接成一个链表。
+ 
+ struct {
+   struct spinlock lock;
+   struct run *freelist;
+-} kmem;
++  uint64 freenum;
++} kmem[NCPU];
++
++
++//使用push_off()可以关闭中断，使用pop_off()可以打开中断,忘记用也能过？？
++// void
++// kinit()
++// {
++//   for(int i = 0 ; i< NCPU; i++)
++//     if(cpus[i].avai)
++//       printf("cpu %d is avaiable\n", i);
++//   for(int i = 0 ; i< NCPU; i++)
++//     initlock(&kmem[i].lock, "kmem");
++//   //freerange(end, (void*)PHYSTOP);
++//   //let me rewrite the freerange
++//   char *p;
++//   p = (char*)PGROUNDUP((uint64)end);//the end value is the start?!
++//   int last = 0; //最近分配的CPU
++//   for(; p + PGSIZE <= (char*)PHYSTOP; p += PGSIZE)
++//     //kfree(p);
++//     //修改调度方式，找到下一个CPU进行分配
++//     while(!cpus[last].avai) last = (last + 1) % NCPU;
++//     //分配 kalloc
++//     acquire(&kmem[last].lock);
++//     struct run *r = (struct run*)p;
++//     r->next = kmem[last].freelist;
++//     kmem[last].freelist = r;
++//     release(&kmem[last].lock);
++  
++//     last = (last + 1) % NCPU;
++// }
++
+ 
+ void
+ kinit()
+ {
+-  initlock(&kmem.lock, "kmem");
+-  freerange(end, (void*)PHYSTOP);
++  for(int i = 0 ; i< NCPU; i++)
++    initlock(&kmem[i].lock, "kmem");
++
++  int cpu_cnt = 0;
++  int avai_cpus[NCPU]; //有多少空闲的
++  for(int i = 0 ; i< NCPU; i++)
++    if(cpus[i].avai)
++      avai_cpus[cpu_cnt++] = i; //空闲记录
++
++  uint64 start = PGROUNDUP((uint64)end);
++  uint64 len = (PHYSTOP - start) / cpu_cnt; //每个 CPU 分配的内存长度freelist ，向下取整，最后丢给最后一个CPU
++  //now_end 指向每个CPU分配区域的最后一个完整页面的头部。
++  uint64 now_start = start, now_end = start + len;
++  memset((void*)start, 1, PHYSTOP - start); // fill with junk at once
++  for(int i = 0; i < cpu_cnt - 1; ++i) {
++    freerange_cpu((void*)now_start, (void*)now_end, avai_cpus[i]);//avai_cpus[i] is id
++    // now_start = now_end + PGSIZE; //更新起始地址
++    // now_end = now_start + len - PGSIZE; 
++    now_end += len, now_start += len;
++  }
++  // 最后一个记得特判！！
++  freerange_cpu((void*)now_start, (void*)PHYSTOP, avai_cpus[cpu_cnt - 1]);
++
++  // int total =0;
++  // for(int i = 0; i < cpu_cnt; ++i) 
++  // {
++  //   acquire(&kmem[avai_cpus[i]].lock);    
++  //   printf("freeunm %d\n", kmem[avai_cpus[i]].freenum);
++  //   total += kmem[avai_cpus[i]].freenum;
++  //   release(&kmem[avai_cpus[i]].lock);    
++  // }
++  // printf("total free page %d\n", total);
+ }
+ 
++
++
+ void
+-freerange(void *pa_start, void *pa_end)
++freerange_cpu(void *pa_start, void *pa_end, int id)
+ {
+   char *p;
+   p = (char*)PGROUNDUP((uint64)pa_start);
+   for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
+-    kfree(p);
++    kfree_cpu(p, id);
++}
++
++void freerange(void *pa_start, void *pa_end)
++{
++  push_off();
++  int id = cpuid();
++  pop_off();
++  freerange_cpu(pa_start, pa_end, id );
+ }
+ 
+ // Free the page of physical memory pointed at by v,
+@@ -44,7 +117,7 @@ freerange(void *pa_start, void *pa_end)
+ // call to kalloc().  (The exception is when
+ // initializing the allocator; see kinit above.)
+ void
+-kfree(void *pa)
++kfree_cpu(void *pa, int id)
+ {
+   struct run *r;
+ 
+@@ -56,27 +129,88 @@ kfree(void *pa)
+ 
+   r = (struct run*)pa;
+ 
+-  acquire(&kmem.lock);
+-  r->next = kmem.freelist;
+-  kmem.freelist = r;
+-  release(&kmem.lock);
++  acquire(&kmem[id].lock);
++  r->next = kmem[id].freelist;
++  kmem[id].freelist = r;
++  kmem[id].freenum++;
++  release(&kmem[id].lock);
++}
++
++void 
++kfree(void *pa)
++{
++  push_off();
++  int id = cpuid();
++  pop_off();
++  kfree_cpu(pa, id);
+ }
+ 
++
+ // Allocate one 4096-byte page of physical memory.
+ // Returns a pointer that the kernel can use.
+ // Returns 0 if the memory cannot be allocated.
++
+ void *
+-kalloc(void)
++kalloc_cpu(int cpu_id)
+ {
+   struct run *r;
+ 
+-  acquire(&kmem.lock);
+-  r = kmem.freelist;
+-  if(r)
+-    kmem.freelist = r->next;
+-  release(&kmem.lock);
++  acquire(&kmem[cpu_id].lock);  //先🔒内存不够
++  r = kmem[cpu_id].freelist;
++  if(r) {
++    kmem[cpu_id].freelist = r->next;
++    kmem[cpu_id].freenum--;
++  }
++  release(&kmem[cpu_id].lock);
+ 
+   if(r)
+-    memset((char*)r, 5, PGSIZE); // fill with junk
++     memset((char*)r, 5, PGSIZE); // fill with junk
++  else {
++    int max_free = kmem[0].freenum, max_free_id = 0;
++    for (int i = 1; i < NCPU; ++i)
++      if (kmem[i].freenum > max_free)
++        max_free = kmem[i].freenum, max_free_id = i;
++    //没有空闲块
++    if(max_free_id == cpu_id || max_free == 0) return (void*)r; 
++    //s small b big
++    int s = cpu_id, b = max_free_id; 
++    if(cpu_id > max_free_id) 
++      s = max_free_id, b = cpu_id;
++    //这里规定先锁 id 小的，再锁大的。
++    acquire(&kmem[s].lock);
++    acquire(&kmem[b].lock);
++    // 偷的时候直接偷一半，避免多次偷
++    int steal_num = (kmem[max_free_id].freenum) / 2;
++    //printf("steal %d from %d to %d\n", steal_num, max_free_id, cpu_id);
++    kmem[max_free_id].freenum -= steal_num, kmem[cpu_id].freenum += steal_num;
++    //链表互指
++    for (int i = 0; i < steal_num; ++i){ //不能加等号，调bug一下午？？！！
++      struct run *p = kmem[max_free_id].freelist;
++      kmem[max_free_id].freelist = p->next;
++      p->next = kmem[cpu_id].freelist;
++      kmem[cpu_id].freelist = p;
++    }
++    //完成分配
++    if (kmem[cpu_id].freelist)
++    {
++      r = kmem[cpu_id].freelist;
++      kmem[cpu_id].freelist = r->next;
++      kmem[cpu_id].freenum--;
++    }
++    release(&kmem[b].lock);
++    release(&kmem[s].lock);
++  }
+   return (void*)r;
+ }
++
++void *
++kalloc(void)
++{
++  push_off();
++  int id = cpuid();
++  pop_off();
++  return kalloc_cpu(id);
++}
++
++
++
+diff --git a/kernel/main.c b/kernel/main.c
+index 9b75ec3..8dbee99 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -3,6 +3,8 @@
+ #include "memlayout.h"
+ #include "riscv.h"
+ #include "defs.h"
++#include "spinlock.h"
++#include "proc.h"
+ 
+ volatile static int started = 0;
+ 
+@@ -11,6 +13,7 @@ void
+ main()
+ {
+   if(cpuid() == 0){
++    mycpu()->avai = 1;
+     consoleinit();
+ #if defined(LAB_PGTBL) || defined(LAB_LOCK)
+     statsinit();
+@@ -39,6 +42,7 @@ main()
+     __sync_synchronize();
+     started = 1;
+   } else {
++    mycpu()->avai = 1; 
+     while(started == 0)
+       ;
+     __sync_synchronize();
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 9c16ea7..88d45b3 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -24,6 +24,7 @@ struct cpu {
+   struct context context;     // swtch() here to enter scheduler().
+   int noff;                   // Depth of push_off() nesting.
+   int intena;                 // Were interrupts enabled before push_off()?
++  int avai;              // is this CPU available?
+ };
+ 
+ extern struct cpu cpus[NCPU];
+diff --git a/time.txt b/time.txt
+new file mode 100644
+index 0000000..3cacc0b
+--- /dev/null
++++ b/time.txt
+@@ -0,0 +1 @@
++12
+\ No newline at end of file

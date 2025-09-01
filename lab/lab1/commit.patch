@@ -1,0 +1,308 @@
+diff --git a/Makefile b/Makefile
+index b971308..bb37988 100644
+--- a/Makefile
++++ b/Makefile
+@@ -242,15 +242,8 @@ qemu-gdb: $K/kernel .gdbinit fs.img
+ 	@echo "*** Now run 'gdb' in another window." 1>&2
+ 	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
+ 
+-GDBARGS = 
+-GDBARGS += -ex 'set architecture riscv:rv64'
+-GDBARGS += -ex 'target remote 127.0.0.1:$(GDBPORT)'
+-GDBARGS += -ex 'symbol-file kernel/kernel'
+-GDBARGS += -ex 'set riscv use-compressed-breakpoints yes'
+-
+-
+ gdb: 
+-	$(GDB) $(GDBARGS)
++	$(GDB)
+ 
+ ##
+ ##  FOR testing lab grading script
+diff --git a/answer_lab1.md b/answer_lab1.md
+new file mode 100644
+index 0000000..334bd64
+--- /dev/null
++++ b/answer_lab1.md
+@@ -0,0 +1,37 @@
++# 一
++1. `argc`的值是3，分别是程序名`sleep`和两个参数`hello`和`world`
++2. `argv`数组的大小是`argc + 1`，最后一个元素是一个空指针（`NULL`），用于标记数组的结束。所以`argv`数组的大小是4
++3. `sleep(arg), printf(arg), exit(arg) ``
++# 二（问题一）
++1. 在ping-pong实验中，代码通过 `pipe` 系统调用创建了两个管道（`p_ping` 和 `p_pong`），每个管道都有两个端点：一个用于写（`[1]`），另一个用于读（`[0]`）。随后，代码使用 `fork` 系统调用创建了一个子进程。这样，父进程和子进程之间就可以通过这两个管道进行通信。
++
++### 创建管道
++
++1. `pipe(p_ping)`：创建一个管道，`p_ping[0]`用于读，`p_ping[1]`用于写。
++2. `pipe(p_pong)`：创建另一个管道，`p_pong[0]`用于读，`p_pong[1]`用于写。
++
++### 使用`fork`创建子进程
++
++`fork`系统调用会创建一个新的进程（子进程），它是当前进程（父进程）的副本。在`fork`之后，父进程和子进程将从`fork`调用之后的代码开始执行，但它们拥有独立的内存空间。
++
++### 通过管道传输数据
++
++- **父进程**：
++    - 关闭不需要的读端（`p_ping[0]`）和写端（`p_pong[1]`）。
++    - 向`p_ping[1]`写入父进程的PID。
++    - 从`p_pong[0]`读取子进程发送的PID。
++- **子进程**：
++    - 关闭不需要的写端（`p_ping[1]`）和读端（`p_pong[0]`）。
++    - 从`p_ping[0]`读取父进程发送的PID。
++    - 向`p_pong[1]`写入子进程的PID。
++
++### 通信流程
++
++1. 父进程通过`p_ping`管道向子进程发送其PID。
++2. 子进程从`p_ping`管道读取父进程的PID，并通过`p_pong`管道向父进程发送其自己的PID。
++3. 父进程从`p_pong`管道读取子进程的PID。
++
++这样，通过两个管道，父进程和子进程能够相互发送和接收数据，实现了进程间的通信。、
++# 二（问题二）
++当一个进程终止时，它的父进程需要通过 `wait()` 系统调用来回收该进程的资源。如果父进程没有这样做（例如，父进程在等待子进程结束之前继续执行其他操作），子进程就会变成僵尸进程。对于管道来说，如果写端进程终止而写端未关闭，系统不会立即释放这个管道资源，因为理论上还可能有数据写入（尽管实际上写端进程已经不存在了）。
++**`wc` 进程的行为**：在子进程中，如果它执行 `wc` 命令而没有正确关闭管道的写端，并且子进程随后结束了（比如因为执行完 `exec` 后 `wc` 命令完成），那么 `wc` 进程（现在成为了孤儿进程，因为子进程已经终止）可能会尝试从已经关闭的读端读取数据（如果父进程关闭了读端），或者更关键的是，由于写端未关闭，系统可能会认为管道仍然活跃，导致 `wc` 进程挂起等待更多的输入。
+\ No newline at end of file
+diff --git a/commands.gdb b/commands.gdb
+new file mode 100644
+index 0000000..9903e59
+--- /dev/null
++++ b/commands.gdb
+@@ -0,0 +1,78 @@
++si
++si
++si
++si
++si
++si
++si 5
++si
++si
++si
++u 58
++si
++u 29
++s
++u 201
++p p->name
++finish
++u 42
++s
++n
++n
++n
++n
++n
++n
++n
++n
++si
++si
++si 8
++si 8
++si 8
++si 5
++si
++si
++n
++n
++n
++n
++n
++s
++u 112
++si
++si 6
++si 6
++si 8
++si 8
++si 8
++si 8
++si
++si
++si
++si
++si 4
++si
++si
++si 8
++si 8
++si 8
++si 8
++si 8
++n
++n
++n
++n
++n
++n
++n
++n
++n
++n
++n
++n
++n
++n
++s
++n
++p p->name
+diff --git a/user/find.c b/user/find.c
+new file mode 100644
+index 0000000..30ac6ed
+--- /dev/null
++++ b/user/find.c
+@@ -0,0 +1,75 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/fcntl.h"
++#include "kernel/fs.h"
++#include "user/user.h"
++
++
++void find(char *path, char *filename) {
++  int fd;
++  struct stat st;
++  //Could not open the directory .
++  if ((fd = open(path, 0)) < 0) {
++    fprintf(2, "find: cannot open %s\n", path);
++    return;
++  }
++  // Could not stat the directory .
++  if (fstat(fd, &st) < 0) {
++    fprintf(2, "find: cannot stat %s\n", path);
++    close(fd);
++    return;
++  }
++
++  if(st.type == T_FILE) {
++      fprintf(2, "find: %s not a directory.\n", path); //the path could be a file.
++      return;
++  }
++  //start
++    char buf[512];
++    if (strlen(path) + 1 + DIRSIZ + 1 > sizeof buf) {
++    printf("find: path too long\n");
++    return ;
++    }
++    strcpy(buf, path);
++    char *p = buf + strlen(buf);
++    *p++ = '/';
++    //read all the file in the directory
++    struct dirent de;
++
++    while (read(fd, &de, sizeof(de)) == sizeof(de)) {
++    if (de.inum == 0) continue;
++    if(strcmp(".",de.name) == 0 || strcmp("..",de.name) == 0){
++        continue;
++    }
++    memmove(p, de.name, DIRSIZ);
++    p[DIRSIZ] = 0;
++
++    if (stat(buf, &st) < 0) {
++        printf("find: cannot stat %s\n", buf);
++        continue;
++    }
++    if(st.type == T_DIR){
++        if(strcmp(filename, de.name)==0){
++            printf("%s\n", buf);
++        }//if the dir match, then output(or the second and fourth test cases will be failed)
++        find(buf, filename);
++    }else if(st.type == T_FILE){
++        if(strcmp(filename, de.name)==0){
++            printf("%s\n", buf);
++        }
++    }
++    }
++  close(fd);
++}
++
++
++int main(int argc, char *argv[]) {
++  if (argc != 3) {
++    printf("Wrong argument num! Usage like this: find <path> <name>\n");
++    exit(-1);
++  }
++  char *path = argv[1];
++  char *filename = argv[2];
++  find(path, filename);
++  exit(0);
++}
+diff --git a/user/pingpong.c b/user/pingpong.c
+new file mode 100644
+index 0000000..e6eacf8
+--- /dev/null
++++ b/user/pingpong.c
+@@ -0,0 +1,51 @@
++    #include "kernel/types.h"
++    #include "user/user.h"
++
++    int main(int argc, char *argv[])
++    {
++        int p_ping[2], p_pong[2];
++        int buffer = 0;
++        if(pipe(p_ping) < 0){
++            printf("pipe error\n");
++            exit(1);
++        }
++        if(pipe(p_pong) < 0){
++            printf("pipe error\n");
++            exit(1);
++        }
++        int fork_ret = fork();
++        if(fork_ret < 0){
++            printf("fork error\n");
++            exit(1);
++        }
++        else
++        if(fork_ret == 0){
++            //child
++            //->ping
++            //pong->
++            close(p_ping[1]); 
++            close(p_pong[0]);
++            //pre_work finish.
++            read(p_ping[0], &buffer, sizeof(int));
++            printf("%d: received ping from pid %d\n", getpid(), buffer);//getppid grep the child pid
++            buffer = getpid(); //important to deal with the sender_pid
++            write(p_pong[1], &buffer, sizeof(int));
++            close(p_ping[0]);
++            close(p_pong[1]);
++
++        }else{
++            //parent
++            //->pong
++            //ping->
++            close(p_ping[0]);
++            close(p_pong[1]);
++            //pre_work finish.
++            buffer = getpid();; //important to deal with the sender_pid
++            write(p_ping[1], &buffer, sizeof(int));
++            read(p_pong[0], &buffer, sizeof(int));
++            printf("%d: received pong from pid %d\n", getpid(),buffer);//fork_ret is the child pid
++            close(p_ping[1]);
++            close(p_pong[0]);
++        }
++        exit(0);//the pipe would return to pool by the glibc.
++    }
+diff --git a/user/sleep.c b/user/sleep.c
+new file mode 100644
+index 0000000..0f572eb
+--- /dev/null
++++ b/user/sleep.c
+@@ -0,0 +1,14 @@
++#include "kernel/types.h" 
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{
++    if(argc != 2){
++        printf("Sleep needs one argument!\n");
++        exit(-1);
++    }
++    int ticks = atoi(argv[1]);//转换整数
++    sleep(ticks);
++    printf("nothing happens for a little while\n",ticks);
++    exit(0);
++}
+\ No newline at end of file
